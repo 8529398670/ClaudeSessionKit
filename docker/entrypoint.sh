@@ -31,6 +31,10 @@ DC_STT_URL=$SPEECH_URL/audio/transcriptions
 DC_STT_MODEL=$STT_MODEL
 MOUTH_KOKORO_URL=$SPEECH_URL
 MOUTH_KOKORO_MODEL=$TTS_MODEL
+DC_KOKORO_URL=$SPEECH_URL/audio/speech
+DC_KOKORO_MODEL=$TTS_MODEL
+DC_TTS_URL=$SPEECH_URL/audio/speech
+DC_TTS_MODEL=$TTS_MODEL
 DC_VOICE=$VOICE
 EOF
 cp "$HOME/.sessionkit-docker.env" "$HOME/.ssh/environment"
@@ -83,6 +87,28 @@ def merge(path, update):
 
 merge(conf_path(), {"final": {"url": url, "model": stt}})
 merge(voices.settings_path(), {"tts": {"url": url, "model": tts}, "voice": voice})
+
+# The phone bot takes its DC_* settings from its job file and phone.json, both
+# written by `sessionphone bot install`. Keep their speech settings in step with
+# this container, so calls speak through the speaches container rather than the
+# bot's default of 127.0.0.1:8890, which nothing serves here.
+import plistlib
+speech = {
+    "DC_STT_URL": f"{url}/audio/transcriptions", "DC_STT_MODEL": stt,
+    "DC_KOKORO_URL": f"{url}/audio/speech", "DC_KOKORO_MODEL": tts,
+    "DC_TTS_URL": f"{url}/audio/speech", "DC_TTS_MODEL": tts,
+    "DC_VOICE": voice,
+}
+for p in (Path.home() / "Library" / "LaunchAgents").glob("dev.sessionkit.phone.bot.*.plist"):
+    job = plistlib.loads(p.read_bytes())
+    job.setdefault("EnvironmentVariables", {}).update(speech)
+    p.write_bytes(plistlib.dumps(job))
+phone = Path.home() / ".sessionkit" / "phone" / "settings" / "phone.json"
+if phone.exists():
+    data = json.loads(phone.read_text())
+    for bot in data.get("bots", {}).values():
+        bot.update(speech)
+    phone.write_text(json.dumps(data, indent=2) + "\n")
 PY
 
 # --- 3. sshd -----------------------------------------------------------------

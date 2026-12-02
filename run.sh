@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
 # Session Kit in Docker on a Mac.
 #
-#   ./run.sh up          build if needed, start the speech server and the kit
+#   ./run.sh             start or repair whatever is needed, then follow the kit's log
+#                        (Ctrl-C stops following; everything keeps running):
+#                        PulseAudio on the Mac, the image (rebuilt when Dockerfile or
+#                        docker/ changed), the speech server, the kit (restarted on a new
+#                        image), and the phone seat. Safe to run any time. Same as ./run.sh up
+#   ./run.sh restart     stop and start both containers (picks up run.sh and image changes)
 #   ./run.sh shell       a shell in the kit container
 #   ./run.sh seat        open the phone seat (the Claude session your phone reaches)
 #   ./run.sh ssh-config  add a "sessionkit" host to ~/.ssh/config (for the desktop app)
 #   ./run.sh audio       start PulseAudio on the Mac, so the container can use its mic and speakers
 #   ./run.sh status      what is running
-#   ./run.sh logs        the kit container's log
+#   ./run.sh logs        follow the kit container's log (Ctrl-C to stop following)
 #   ./run.sh build       rebuild the kit image (upgrades the kit)
 #   ./run.sh down        stop both containers (your data stays in Docker volumes)
 set -euo pipefail
@@ -30,7 +35,86 @@ say() { printf '%s\n' "$*"; }
 
 running() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = true ]; }
 
-build() { docker build -t "$IMAGE" .; }
+status() { docker ps --filter "name=sessionkit" --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'; }
+
+# Follow the kit's log in a terminal; in a script, just show the recent lines.
+follow_logs() {
+    if [ -t 1 ]; then
+        say "Following the kit log. Ctrl-C stops following; the containers keep running."
+        docker logs -f --tail 50 "$KIT" || true
+    else
+        docker logs --tail 50 "$KIT"
+    fi
+}
+
+stop_all() {
+    docker rm -f "$KIT" "$SPEECH" >/dev/null 2>&1 || true
+    say "Stopped. Data stays in the sessionkit-home and sessionkit-hf volumes."
+}
+
+# The seat (the Claude session your phone reaches) runs in tmux session
+# "claude" inside the container. A container restart ends it, so up starts it
+# again once Claude Code is signed in.
+start_seat() {
+    # wait for the entrypoint to finish (it starts sshd after writing the settings;
+    # its pid file stays in the volume, so look for the process)
+    local i
+    for i in $(seq 30); do
+        docker exec "$KIT" pgrep -x sshd >/dev/null 2>&1 && break
+        sleep 1
+    done
+    if docker exec "$KIT" tmux has-session -t claude 2>/dev/null; then
+        return
+    fi
+    if ! docker exec "$KIT" test -f /home/kit/.claude/.credentials.json; then
+        say "Seat not started: sign in first (./run.sh shell, then claude and /login, then kit-init)."
+        return
+    fi
+    docker exec "$KIT" bash -lc 'mkdir -p ~/work && cd ~/work && tmux new-session -d -s claude "bash -lc \"session start; exec bash -l\""'
+    say "Seat started in tmux session \"claude\"; open it with ./run.sh seat."
+}
+
+# PulseAudio on the Mac, unless it is already listening or not installed.
+ensure_audio() {
+    lsof -nP -iTCP:4713 -sTCP:LISTEN >/dev/null 2>&1 && return
+    if command -v pulseaudio >/dev/null; then
+        ( audio ) || say "PulseAudio did not start; the kit runs without sound through the Mac."
+    else
+        say "No sound through the Mac until PulseAudio is installed: brew install pulseaudio"
+    fi
+}
+
+# A hash of everything the image is built from, kept as a label on the image,
+# so up can tell when the image is out of date.
+src_hash() { cat Dockerfile docker/* | shasum | cut -c1-16; }
+image_hash() { docker image inspect -f '{{index .Config.Labels "sessionkit.src"}}' "$IMAGE" 2>/dev/null || true; }
+
+# The kit container needs recreating when it runs an older image, or when the
+# PulseAudio cookie exists but the container was started without it.
+kit_stale() {
+    [ "$(docker inspect -f '{{.Image}}' "$KIT" 2>/dev/null)" != "$(docker image inspect -f '{{.Id}}' "$IMAGE" 2>/dev/null)" ] && return 0
+    [ -f "$PULSE_COOKIE" ] && ! docker exec "$KIT" test -f /run/pulse-cookie && return 0
+    return 1
+}
+
+up() {
+    ensure_audio
+    if [ "$(image_hash)" != "$(src_hash)" ]; then
+        say "The kit image is missing or older than Dockerfile/docker/: building it."
+        build
+    fi
+    if running "$KIT" && kit_stale; then
+        say "Restarting the kit container on the current image and sound settings."
+        docker rm -f "$KIT" >/dev/null
+    fi
+    start_speech
+    start_kit
+    start_seat
+    status
+    follow_logs
+}
+
+build() { docker build --label "sessionkit.src=$(src_hash)" -t "$IMAGE" .; }
 
 ensure_key() {
     if [ ! -f "$KEY" ]; then
@@ -143,24 +227,20 @@ audio() {
     else
         say "  microphone: none (this Mac has no real input device; plug one in, then run this again)"
     fi
-    if running "$KIT" && [ ! "$(docker exec "$KIT" sh -c 'test -f /run/pulse-cookie && echo y')" ]; then
-        say "Restart the kit container once so it picks up the PulseAudio cookie: ./run.sh down && ./run.sh up"
-    fi
 }
 
 case "${1:-up}" in
-    up) start_speech; start_kit ;;
+    up) up ;;
+    restart) stop_all; up ;;
     shell) exec docker exec -it "$KIT" bash -l ;;
     seat)
-        if ! docker exec "$KIT" tmux has-session -t claude 2>/dev/null; then
-            docker exec "$KIT" bash -lc 'mkdir -p ~/work && cd ~/work && tmux new-session -d -s claude "bash -lc \"session start; exec bash -l\""'
-        fi
+        start_seat
         exec docker exec -it "$KIT" tmux attach -t claude ;;
     ssh-config) ssh_config ;;
-    audio) audio ;;
-    status) docker ps --filter "name=sessionkit" --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}' ;;
-    logs) docker logs --tail 100 "$KIT" ;;
+    audio) audio; running "$KIT" && kit_stale && say "Run ./run.sh so the kit container picks up the PulseAudio cookie." ;;
+    status) status ;;
+    logs) follow_logs ;;
     build) build ;;
-    down) docker rm -f "$KIT" "$SPEECH" >/dev/null 2>&1 || true; say "Stopped. Data stays in the sessionkit-home and sessionkit-hf volumes." ;;
-    *) sed -n '2,12p' "$0"; exit 2 ;;
+    down) stop_all ;;
+    *) sed -n '2,17p' "$0"; exit 2 ;;
 esac

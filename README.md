@@ -31,11 +31,16 @@ kit's mail and settings) and `sessionkit-hf` (the speech models, about 1 GB).
 ## Start
 
 ```bash
-./run.sh up
+./run.sh
 ```
 
-Builds the image the first time, starts the speech server (fetches its two
-models once), then the kit. Then, once:
+Safe to run any time: it starts or repairs whatever is needed, then follows
+the kit's log (Ctrl-C stops following; everything keeps running). It starts
+PulseAudio on the Mac if it is installed, builds the image (again whenever
+`Dockerfile` or `docker/` change), starts the speech server (fetching its two
+models once), restarts the kit container when its image or sound settings are
+out of date, and starts the phone seat once Claude Code is signed in. Then,
+the first time only:
 
 ```bash
 ./run.sh shell
@@ -91,8 +96,8 @@ Starts PulseAudio on the Mac with only the default output (and default input,
 when it is a real microphone), listening on 127.0.0.1:4713 with a cookie.
 PulseAudio's own device detection opens every CoreAudio device and hangs on
 virtual ones such as Background Music, so `mac/coreaudio-default.py` picks the
-devices instead. Restart the kit container once after the first run so it
-gets the cookie.
+devices instead. `./run.sh` starts it too, and restarts the kit container so it gets the
+cookie.
 
 Test it from inside the container:
 
@@ -116,19 +121,20 @@ container, where the kit's plugins load.
 
 | Command | What it does |
 | --- | --- |
-| `./run.sh up` | build if needed, start both containers |
+| `./run.sh` (or `up`) | start or repair everything (sound, image, containers, seat), then follow the log |
+| `./run.sh restart` | stop and start both containers; the volumes stay |
 | `./run.sh shell` | a shell in the kit container |
 | `./run.sh seat` | open the phone seat (starts it in tmux if needed) |
 | `./run.sh audio` | start PulseAudio on the Mac |
 | `./run.sh ssh-config` | add the `sessionkit` SSH host |
 | `./run.sh status` | what is running |
-| `./run.sh logs` | the kit container's log |
+| `./run.sh logs` | follow the kit container's log (Ctrl-C stops following) |
 | `./run.sh build` | rebuild the image (upgrades the kit) |
 | `./run.sh down` | stop both containers; the volumes stay |
 
 Claude's voice is `VOICE` at the top of `run.sh` (default `af_heart`), used for
 both calls and the room. Any Kokoro voice id works; `mouth voices` in the
-container lists them. Change it, then `./run.sh down` and `./run.sh up`.
+container lists them. Change it, then `./run.sh restart`.
 
 ## How the Linux gaps are covered
 
@@ -171,8 +177,8 @@ so an upgrade cannot skip one silently.
 - **The room microphone.** The keeper (the room ear) still calls macOS's
   `system_profiler` to watch input devices; hearing the room is untested. A Mac
   mini has no built-in microphone anyway.
-- **Kit upgrades.** Rebuild the image (`./run.sh build`, then `./run.sh down`
-  and `./run.sh up`); if a patch no longer matches, the build stops and says
+- **Kit upgrades.** Run `./run.sh` after a change to the
+  Dockerfile, or `./run.sh build` then `./run.sh restart` for a newer kit; if a patch no longer matches, the build stops and says
   which.
 
 ## Files
