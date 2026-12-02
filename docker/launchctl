@@ -204,11 +204,14 @@ def kickstart(args: list[str]) -> int:
 
 
 def boot() -> int:
-    """Load every RunAtLoad plist in ~/Library/LaunchAgents (container start)."""
+    """Load every RunAtLoad plist in ~/Library/LaunchAgents (container start).
+
+    Runs only at container start, when no job can be running yet, so every
+    record left from the last container is cleared: its pids may now belong to
+    unrelated processes."""
     if STATE.is_dir():
-        for f in STATE.glob("*.json"):
-            if not _loaded(f.stem):
-                f.unlink(missing_ok=True)
+        for f in list(STATE.glob("*.json")) + list(STATE.glob("*.kick")):
+            f.unlink(missing_ok=True)
     if not AGENTS.is_dir():
         return 0
     for p in sorted(AGENTS.glob("*.plist")):

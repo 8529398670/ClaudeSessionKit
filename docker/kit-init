@@ -18,6 +18,8 @@ if [ "$rc" -ne 0 ] && [ "$rc" -ne 4 ]; then
     exit "$rc"
 fi
 pager settings hooks on || true
+# the box Claude's spoken replies go through into a phone call
+message setup --box claude-chat >/dev/null || true
 
 echo
 echo "Session Kit is set up. Start the default seat with:"

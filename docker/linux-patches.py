@@ -15,6 +15,12 @@ time instead of silently doing nothing.
 3. sessionphone/service.py: the phone bot's install refused without macOS's
    launchd. The container ships a launchctl stand-in, so the bot installs
    whenever `launchctl` is on PATH.
+4. sessionmail/postfix/vmailbox-gen: the alias map gives the seat's mail a
+   "doorbell" copy in the live session's box, which is what wakes the session.
+   A session counts as live when its start time matches the procStart Claude
+   Code recorded. On Linux that is clock ticks since boot, not a date, so no
+   session was ever live and phone messages never woke the seat. The ticks are
+   now turned into a time (boot time + ticks / CLK_TCK).
 """
 import sys
 from pathlib import Path
@@ -74,6 +80,22 @@ def follow(box: Path | str, on_wake''',
         "sessiontools/start/default_seat.py",
         'HEARING_PLATFORM = "darwin"\n',
         'HEARING_PLATFORM = sys.platform  # linux-patches: the seat hears on Linux too\n',
+    ),
+    (
+        "sessionmail/postfix/vmailbox-gen",
+        """  printf '%s\\n' "$cars" | jq -s -c --arg ps "$ps_tab" '
+    def epoch: try (gsub(" +"; " ") | sub("^ | $"; ""; "g")
+                    | strptime("%a %b %d %H:%M:%S %Y") | mktime) catch null;""",
+        """  # linux-patches: on Linux, Claude Code's sidecar procStart is clock ticks since
+  # boot (/proc/<pid>/stat field 22), not ps's lstart date: turn it into epoch seconds.
+  local btime hz
+  btime="$(awk '/^btime /{print $2}' /proc/stat 2>/dev/null)"
+  hz="$(getconf CLK_TCK 2>/dev/null)"
+  printf '%s\\n' "$cars" | jq -s -c --arg ps "$ps_tab" \\
+      --argjson btime "${btime:-0}" --argjson hz "${hz:-100}" '
+    def epoch: if test("^[0-9]+$") then ($btime + (tonumber / $hz))
+               else try (gsub(" +"; " ") | sub("^ | $"; ""; "g")
+                    | strptime("%a %b %d %H:%M:%S %Y") | mktime) catch null end;""",
     ),
     (
         "sessionphone/service.py",

@@ -36,7 +36,11 @@ ENV UV_TOOL_DIR=/opt/uv/tools \
     PATH=/opt/sessionkit/bin:/opt/uv/bin:/home/kit/.local/bin:/usr/local/bin:/usr/bin:/bin
 
 RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_NO_MODIFY_PATH=1 sh
-RUN uv tool install --python 3.14 sessionkit
+# `uv tool install` does not read the kit's uv.lock, so pin what the lock pins
+# where a newer release breaks it: pyOpenSSL 26.5 / cryptography 51 stop
+# aiortc's DTLS handshake, so phone calls connect but carry no audio.
+RUN uv tool install --python 3.14 sessionkit \
+      --with 'pyopenssl==26.4.0' --with 'cryptography==50.0.2'
 
 COPY --chown=kit:kit docker/linux-patches.py /opt/sessionkit/linux-patches.py
 RUN /opt/uv/tools/sessionkit/bin/python /opt/sessionkit/linux-patches.py \

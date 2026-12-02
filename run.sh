@@ -3,6 +3,7 @@
 #
 #   ./run.sh up          build if needed, start the speech server and the kit
 #   ./run.sh shell       a shell in the kit container
+#   ./run.sh seat        open the phone seat (the Claude session your phone reaches)
 #   ./run.sh ssh-config  add a "sessionkit" host to ~/.ssh/config (for the desktop app)
 #   ./run.sh audio       start PulseAudio on the Mac, so the container can use its mic and speakers
 #   ./run.sh status      what is running
@@ -19,6 +20,7 @@ NET=sessionkit
 SPEECH_IMAGE=ghcr.io/speaches-ai/speaches:latest-cpu
 STT_MODEL=Systran/faster-whisper-small.en
 TTS_MODEL=speaches-ai/Kokoro-82M-v1.0-ONNX
+VOICE=af_heart   # a Kokoro voice id: `mouth voices` in the container lists them
 SSH_PORT=2222
 SPEECH_PORT=8890
 KEY=$PWD/ssh/id_ed25519
@@ -72,7 +74,7 @@ start_kit() {
     docker run -d --name "$KIT" --hostname sessionkit --network "$NET" --restart unless-stopped \
         --add-host host.docker.internal:host-gateway \
         -p 127.0.0.1:$SSH_PORT:2222 \
-        -e STT_MODEL="$STT_MODEL" -e TTS_MODEL="$TTS_MODEL" \
+        -e STT_MODEL="$STT_MODEL" -e TTS_MODEL="$TTS_MODEL" -e VOICE="$VOICE" \
         -v sessionkit-home:/home/kit \
         -v "$KEY.pub:/run/authorized_keys:ro" \
         "${cookie[@]}" \
@@ -149,6 +151,11 @@ audio() {
 case "${1:-up}" in
     up) start_speech; start_kit ;;
     shell) exec docker exec -it "$KIT" bash -l ;;
+    seat)
+        if ! docker exec "$KIT" tmux has-session -t claude 2>/dev/null; then
+            docker exec "$KIT" bash -lc 'mkdir -p ~/work && cd ~/work && tmux new-session -d -s claude "bash -lc \"session start; exec bash -l\""'
+        fi
+        exec docker exec -it "$KIT" tmux attach -t claude ;;
     ssh-config) ssh_config ;;
     audio) audio ;;
     status) docker ps --filter "name=sessionkit" --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}' ;;

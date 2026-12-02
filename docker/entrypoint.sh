@@ -10,6 +10,7 @@ export USER=${USER:-$(id -un)}
 SPEECH_URL=${SPEECH_URL:-http://speech:8000/v1}
 STT_MODEL=${STT_MODEL:-Systran/faster-whisper-small.en}
 TTS_MODEL=${TTS_MODEL:-speaches-ai/Kokoro-82M-v1.0-ONNX}
+VOICE=${VOICE:-af_heart}
 PULSE_HOST=${PULSE_HOST:-host.docker.internal}
 KIT_PY=/opt/uv/tools/sessionkit/bin/python
 PATH_ALL=/opt/sessionkit/bin:/opt/uv/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin
@@ -30,6 +31,7 @@ DC_STT_URL=$SPEECH_URL/audio/transcriptions
 DC_STT_MODEL=$STT_MODEL
 MOUTH_KOKORO_URL=$SPEECH_URL
 MOUTH_KOKORO_MODEL=$TTS_MODEL
+DC_VOICE=$VOICE
 EOF
 cp "$HOME/.sessionkit-docker.env" "$HOME/.ssh/environment"
 chmod 600 "$HOME/.ssh/environment"
@@ -57,10 +59,10 @@ fi
 } > "$HOME/.config/pulse/client.conf"
 
 # --- 2. the kit's speech settings -----------------------------------------
-"$KIT_PY" - "$SPEECH_URL" "$STT_MODEL" "$TTS_MODEL" <<'PY' || echo "entrypoint: speech settings not written" >&2
+"$KIT_PY" - "$SPEECH_URL" "$STT_MODEL" "$TTS_MODEL" "$VOICE" <<'PY' || echo "entrypoint: speech settings not written" >&2
 import json, sys
 from pathlib import Path
-url, stt, tts = sys.argv[1:]
+url, stt, tts, voice = sys.argv[1:]
 from ears.listen.stt import conf_path
 from mouth import voices
 
@@ -80,7 +82,7 @@ def merge(path, update):
     path.chmod(0o600)
 
 merge(conf_path(), {"final": {"url": url, "model": stt}})
-merge(voices.settings_path(), {"tts": {"url": url, "model": tts}})
+merge(voices.settings_path(), {"tts": {"url": url, "model": tts}, "voice": voice})
 PY
 
 # --- 3. sshd -----------------------------------------------------------------
@@ -110,6 +112,20 @@ EOF
 /usr/sbin/sshd -f "$SSHD_DIR/sshd_config" -E "$SSHD_DIR/sshd.log" || echo "entrypoint: sshd did not start (see $SSHD_DIR/sshd.log)" >&2
 
 # --- 4. the kit's background jobs -----------------------------------------
+# Some jobs run a renamed hard link of the kit's Python (<venv>/libexec/NAME),
+# made at install time inside /opt/uv, which a new container does not have.
+"$KIT_PY" - <<'PY' || echo "entrypoint: could not remake libexec links" >&2
+import plistlib
+from pathlib import Path
+from sessionphone.procname import named_python
+for p in (Path.home() / "Library" / "LaunchAgents").glob("*.plist"):
+    try:
+        exe = Path(plistlib.loads(p.read_bytes())["ProgramArguments"][0])
+    except Exception:
+        continue
+    if exe.parent.name == "libexec" and not exe.exists():
+        named_python(exe.name, str(exe.parent.parent / "bin" / "python"))
+PY
 launchctl boot || true
 
 exec "$@"

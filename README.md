@@ -51,11 +51,15 @@ kit-init
 prerequisites: the plugins, `ears install`, the voice services, `sessionkit
 setup` and the mail hooks.
 
-Start the session that hears your phone (the default seat):
+Start the session that hears your phone (the default seat), from the Mac:
 
 ```bash
-session start
+./run.sh seat
 ```
+
+It runs `session start` in a tmux session named `claude` inside the container
+(or opens it if it is already running). Detach with `Ctrl-b d`; it keeps
+listening.
 
 ## Your phone
 
@@ -114,6 +118,7 @@ container, where the kit's plugins load.
 | --- | --- |
 | `./run.sh up` | build if needed, start both containers |
 | `./run.sh shell` | a shell in the kit container |
+| `./run.sh seat` | open the phone seat (starts it in tmux if needed) |
 | `./run.sh audio` | start PulseAudio on the Mac |
 | `./run.sh ssh-config` | add the `sessionkit` SSH host |
 | `./run.sh status` | what is running |
@@ -121,9 +126,13 @@ container, where the kit's plugins load.
 | `./run.sh build` | rebuild the image (upgrades the kit) |
 | `./run.sh down` | stop both containers; the volumes stay |
 
+Claude's voice is `VOICE` at the top of `run.sh` (default `af_heart`), used for
+both calls and the room. Any Kokoro voice id works; `mouth voices` in the
+container lists them. Change it, then `./run.sh down` and `./run.sh up`.
+
 ## How the Linux gaps are covered
 
-Session Kit says Linux is "preliminary" with no install steps yet. Three things
+Session Kit says Linux is "preliminary" with no install steps yet. Five things
 stood in the way, each handled at build time:
 
 1. **`launchctl`.** The kit installs its background jobs as launchd agents.
@@ -136,13 +145,29 @@ stood in the way, each handled at build time:
    polling-only wait (it already polled every second behind kqueue).
 3. **macOS-only gates.** The default seat (the session your phone reaches) and
    `sessionphone bot install` refused off macOS. The patch lifts both.
+4. **Linux start times.** A session gets the seat's mail (its "doorbell
+   copy") only when its process start time matches the one Claude Code
+   recorded. On Linux, Claude Code records clock ticks since boot rather than a
+   date, so no session ever counted as live and phone messages never woke the
+   seat. The patch converts the ticks.
+5. **Silent calls.** `uv tool install` does not read the kit's `uv.lock`, and
+   the newer pyOpenSSL 26.5 / cryptography 51 stop aiortc's DTLS handshake:
+   a call rings and its timer runs, but no audio flows either way. The
+   Dockerfile pins the lock's pyOpenSSL 26.4.0 and cryptography 50.0.2. (This
+   likely affects a fresh install on a Mac too.)
 
 Each patch matches exact text and fails the build if the kit's code changes,
 so an upgrade cannot skip one silently.
 
 ## Known gaps
 
-- **Speed.** Speech runs on the CPU: a sentence takes a few seconds to speak.
+- **Speed.** Speech runs on the CPU. On a 2018 Mac mini with 6 CPUs, a
+  spoken phrase takes 5 to 7 s to transcribe and a reply about 10 s to come
+  back. A smaller Whisper model (`STT_MODEL` in `run.sh`) is faster and less
+  accurate.
+- **Who is calling.** Claude sees the caller by their Delta Chat display name
+  and is careful with people it does not know. Tell it once that the owner's
+  chat is you.
 - **The room microphone.** The keeper (the room ear) still calls macOS's
   `system_profiler` to watch input devices; hearing the room is untested. A Mac
   mini has no built-in microphone anyway.
