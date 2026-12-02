@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# One-time setup inside the container, after `claude` has been signed in once.
+# The same steps as Session Kit's install.sh, after its prerequisites.
+set -euo pipefail
+
+if ! claude plugin marketplace list 2>/dev/null | grep -q sessionkit; then
+    claude plugin marketplace add sessionkit/sessionkit
+fi
+claude plugin list 2>/dev/null | grep -q 'sessionkit@sessionkit' || claude plugin install sessionkit@sessionkit
+
+ears install
+EARS_MIC_CHECK_S=0 ears services install --agent claude --only mouth,keeper,mail || true
+
+rc=0
+sessionkit setup || rc=$?
+if [ "$rc" -ne 0 ] && [ "$rc" -ne 4 ]; then
+    echo "kit-init: sessionkit setup exited $rc" >&2
+    exit "$rc"
+fi
+pager settings hooks on || true
+
+echo
+echo "Session Kit is set up. Start the default seat with:"
+echo "    session start"

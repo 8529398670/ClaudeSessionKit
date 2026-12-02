@@ -1,0 +1,322 @@
+#!/opt/uv/tools/sessionkit/bin/python
+"""A small stand-in for macOS's launchctl, for Session Kit in a Linux container.
+
+The kit installs its background jobs (the mouth, the keeper, the mail job, the
+phone bot) as launchd agents: it writes a plist and runs `launchctl bootstrap`.
+This script reads the same plists and runs each job under a supervisor
+process that restarts it the way launchd would (KeepAlive, ThrottleInterval).
+
+Supported: bootstrap, bootout, print, list, kickstart, and `boot` (this
+container's own verb: load every RunAtLoad plist in ~/Library/LaunchAgents, as
+launchd does at login). State lives in ~/.local/state/launchctl-shim.
+"""
+from __future__ import annotations
+
+import json
+import os
+import plistlib
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOME = Path.home()
+AGENTS = HOME / "Library" / "LaunchAgents"
+STATE = HOME / ".local" / "state" / "launchctl-shim"
+UID = os.getuid()
+
+
+def _state(label: str) -> Path:
+    return STATE / f"{label}.json"
+
+
+def _read(label: str) -> dict | None:
+    try:
+        return json.loads(_state(label).read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def _write(label: str, data: dict) -> None:
+    STATE.mkdir(parents=True, exist_ok=True)
+    tmp = _state(label).with_suffix(".tmp")
+    tmp.write_text(json.dumps(data))
+    tmp.replace(_state(label))
+
+
+def _alive(pid: int | None) -> bool:
+    if not pid:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    # a zombie counts as gone
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        return stat.rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return True
+
+
+def _label_of(target: str) -> str:
+    # gui/501/dev.sessionkit.voice.ears-mouth -> dev.sessionkit.voice.ears-mouth
+    return target.split("/", 2)[-1] if target.startswith(("gui/", "user/")) else target
+
+
+def _loaded(label: str) -> dict | None:
+    st = _read(label)
+    if st and _alive(st.get("supervisor")):
+        return st
+    return None
+
+
+def bootstrap(plist_path: str) -> int:
+    p = Path(plist_path).expanduser()
+    try:
+        with p.open("rb") as f:
+            plist = plistlib.load(f)
+    except (OSError, plistlib.InvalidFileException) as exc:
+        print(f"Bootstrap failed: 5: Input/output error ({exc})", file=sys.stderr)
+        return 5
+    label = plist.get("Label")
+    if not label:
+        print("Bootstrap failed: no Label", file=sys.stderr)
+        return 22
+    if _loaded(label):
+        print(f"Bootstrap failed: 5: Input/output error (service already loaded: {label})", file=sys.stderr)
+        return 5
+    _write(label, {"plist": str(p), "supervisor": None, "pid": None, "last_exit": None})
+    sup = subprocess.Popen([sys.executable, __file__, "__supervise", label, str(p)],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+    st = _read(label) or {}
+    st["supervisor"] = sup.pid
+    _write(label, st)
+    # wait briefly for the first start, as launchd's RunAtLoad would
+    for _ in range(20):
+        st = _read(label) or {}
+        if st.get("pid") or not plist.get("RunAtLoad", False):
+            break
+        time.sleep(0.1)
+    return 0
+
+
+def _kill_tree(pid: int, sig: int = signal.SIGTERM) -> None:
+    try:
+        os.killpg(pid, sig)
+    except (ProcessLookupError, PermissionError):
+        try:
+            os.kill(pid, sig)
+        except ProcessLookupError:
+            pass
+
+
+def bootout(target: str) -> int:
+    if target.endswith(".plist") or "/" in target and Path(target).suffix == ".plist":
+        try:
+            with Path(target).expanduser().open("rb") as f:
+                label = plistlib.load(f).get("Label", "")
+        except OSError:
+            label = Path(target).stem
+    else:
+        label = _label_of(target)
+    st = _loaded(label)
+    if not st:
+        print(f"Boot-out failed: 3: No such process", file=sys.stderr)
+        return 3
+    _kill_tree(st["supervisor"])
+    for _ in range(50):
+        if not _alive(st["supervisor"]) and not _alive(st.get("pid")):
+            break
+        time.sleep(0.1)
+    else:
+        _kill_tree(st["supervisor"], signal.SIGKILL)
+        if st.get("pid"):
+            _kill_tree(st["pid"], signal.SIGKILL)
+    try:
+        _state(label).unlink()
+    except OSError:
+        pass
+    return 0
+
+
+def print_(target: str) -> int:
+    label = _label_of(target)
+    st = _loaded(label)
+    if not st:
+        print(f"Could not find service \"{label}\" in domain for user gui: {UID}", file=sys.stderr)
+        return 113
+    try:
+        with Path(st["plist"]).open("rb") as f:
+            plist = plistlib.load(f)
+    except OSError:
+        plist = {}
+    pid = st.get("pid") if _alive(st.get("pid")) else None
+    out = [f"gui/{UID}/{label} = {{",
+           "\tactive count = 1" if pid else "\tactive count = 0",
+           f"\tpath = {st['plist']}",
+           f"\tstate = {'running' if pid else 'not running'}",
+           "",
+           f"\tprogram = {(plist.get('ProgramArguments') or [''])[0]}",
+           "\targuments = {"]
+    out += [f"\t\t{a}" for a in plist.get("ProgramArguments") or []]
+    out += ["\t}", "", "\tenvironment = {"]
+    out += [f"\t\t{k} => {v}" for k, v in (plist.get("EnvironmentVariables") or {}).items()]
+    out += ["\t}", ""]
+    if pid:
+        out.append(f"\tpid = {pid}")
+    if st.get("last_exit") is not None:
+        out.append(f"\tlast exit code = {st['last_exit']}")
+    out.append("}")
+    print("\n".join(out))
+    return 0
+
+
+def list_() -> int:
+    print("PID\tStatus\tLabel")
+    if STATE.is_dir():
+        for f in sorted(STATE.glob("*.json")):
+            label = f.stem
+            st = _loaded(label)
+            if not st:
+                continue
+            pid = st.get("pid") if _alive(st.get("pid")) else None
+            print(f"{pid or '-'}\t{st.get('last_exit') or 0}\t{label}")
+    return 0
+
+
+def kickstart(args: list[str]) -> int:
+    kill = "-k" in args
+    target = [a for a in args if not a.startswith("-")][-1]
+    label = _label_of(target)
+    st = _loaded(label)
+    if not st:
+        print(f"Could not find service \"{label}\" in domain for user gui: {UID}", file=sys.stderr)
+        return 113
+    (STATE / f"{label}.kick").touch()
+    if kill and _alive(st.get("pid")):
+        _kill_tree(st["pid"])
+    return 0
+
+
+def boot() -> int:
+    """Load every RunAtLoad plist in ~/Library/LaunchAgents (container start)."""
+    if STATE.is_dir():
+        for f in STATE.glob("*.json"):
+            if not _loaded(f.stem):
+                f.unlink(missing_ok=True)
+    if not AGENTS.is_dir():
+        return 0
+    for p in sorted(AGENTS.glob("*.plist")):
+        try:
+            with p.open("rb") as f:
+                plist = plistlib.load(f)
+        except (OSError, plistlib.InvalidFileException):
+            continue
+        if plist.get("Label") and plist.get("RunAtLoad") and not _loaded(plist["Label"]):
+            print(f"launchctl: loading {plist['Label']}")
+            bootstrap(str(p))
+    return 0
+
+
+def supervise(label: str, plist_path: str) -> int:
+    with open(plist_path, "rb") as f:
+        plist = plistlib.load(f)
+    args = plist.get("ProgramArguments") or [plist.get("Program")]
+    env = {"HOME": str(HOME), "USER": os.environ.get("USER", "kit"),
+           "LOGNAME": os.environ.get("USER", "kit"), "SHELL": "/bin/bash",
+           "TMPDIR": "/tmp", "LANG": os.environ.get("LANG", "C.UTF-8"),
+           "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
+    env.update({k: str(v) for k, v in (plist.get("EnvironmentVariables") or {}).items()})
+    cwd = plist.get("WorkingDirectory") or str(HOME)
+    out_path = plist.get("StandardOutPath")
+    err_path = plist.get("StandardErrorPath")
+    keep_alive = plist.get("KeepAlive", False)
+    throttle = float(plist.get("ThrottleInterval", 10))
+    run_at_load = plist.get("RunAtLoad", False)
+    child: subprocess.Popen | None = None
+
+    def stop(*_):
+        if child and child.poll() is None:
+            _kill_tree(child.pid)
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                _kill_tree(child.pid, signal.SIGKILL)
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    kick = STATE / f"{label}.kick"
+    if not run_at_load:
+        while not kick.exists():
+            time.sleep(1)
+    while True:
+        kick.unlink(missing_ok=True)
+        for pth in (out_path, err_path):
+            if pth:
+                Path(pth).parent.mkdir(parents=True, exist_ok=True)
+        out = open(out_path, "ab") if out_path else subprocess.DEVNULL
+        err = (out if err_path == out_path else open(err_path, "ab")) if err_path else subprocess.DEVNULL
+        started = time.monotonic()
+        try:
+            child = subprocess.Popen(args, env=env, cwd=cwd, stdin=subprocess.DEVNULL,
+                                     stdout=out, stderr=err, start_new_session=True)
+        except OSError as exc:
+            if out_path:
+                with open(out_path, "a") as f:
+                    f.write(f"launchctl shim: could not start {args}: {exc}\n")
+            child = None
+        st = _read(label) or {"plist": plist_path}
+        st.update(supervisor=os.getpid(), pid=child.pid if child else None)
+        _write(label, st)
+        rc = child.wait() if child else 78
+        st = _read(label) or {"plist": plist_path}
+        st.update(pid=None, last_exit=rc)
+        _write(label, st)
+        if not keep_alive and not kick.exists():
+            # a job that is not kept alive waits for a kickstart, as launchd's does
+            while not kick.exists():
+                time.sleep(1)
+            continue
+        if not kick.exists():
+            wait = max(0.0, throttle - (time.monotonic() - started))
+            end = time.monotonic() + wait
+            while time.monotonic() < end and not kick.exists():
+                time.sleep(0.5)
+
+
+def main(argv: list[str]) -> int:
+    if not argv:
+        print("usage: launchctl bootstrap|bootout|print|list|kickstart|boot ...", file=sys.stderr)
+        return 64
+    verb, rest = argv[0], argv[1:]
+    if verb == "__supervise":
+        return supervise(*rest)
+    if verb == "bootstrap":          # bootstrap DOMAIN PLIST...
+        rc = 0
+        for p in rest[1:]:
+            rc = bootstrap(p) or rc
+        return rc
+    if verb == "bootout":            # bootout DOMAIN/LABEL | bootout DOMAIN PLIST
+        return bootout(rest[-1])
+    if verb == "print":
+        return print_(rest[0])
+    if verb == "list":
+        return list_()
+    if verb == "kickstart":
+        return kickstart(rest)
+    if verb == "boot":
+        return boot()
+    if verb in ("enable", "disable", "setenv", "unsetenv"):
+        return 0
+    print(f"launchctl (container shim): '{verb}' is not supported", file=sys.stderr)
+    return 64
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
