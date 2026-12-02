@@ -134,7 +134,8 @@ container, where the kit's plugins load.
 
 Claude's voice is `VOICE` at the top of `run.sh` (default `af_heart`), used for
 both calls and the room. Any Kokoro voice id works; `mouth voices` in the
-container lists them. Change it, then `./run.sh restart`.
+container lists them. Change it, then run `./run.sh`; it restarts the kit
+container when `VOICE`, `STT_MODEL` or `TTS_MODEL` changed.
 
 ## How the Linux gaps are covered
 
@@ -168,9 +169,9 @@ so an upgrade cannot skip one silently.
 ## Known gaps
 
 - **Speed.** Speech runs on the CPU. On a 2018 Mac mini with 6 CPUs, a
-  spoken phrase takes 5 to 7 s to transcribe and a reply about 10 s to come
-  back. A smaller Whisper model (`STT_MODEL` in `run.sh`) is faster and less
-  accurate.
+  short phrase takes about 2 s to transcribe with Whisper `base.en` (the
+  default `STT_MODEL` in `run.sh`), and Claude's reply 5 to 8 s more.
+  `small.en` hears better and is about twice as slow.
 - **Who is calling.** Claude sees the caller by their Delta Chat display name
   and is careful with people it does not know. Tell it once that the owner's
   chat is you.

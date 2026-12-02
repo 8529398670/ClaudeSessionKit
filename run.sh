@@ -5,7 +5,7 @@
 #                        (Ctrl-C stops following; everything keeps running):
 #                        PulseAudio on the Mac, the image (rebuilt when Dockerfile or
 #                        docker/ changed), the speech server, the kit (restarted on a new
-#                        image), and the phone seat. Safe to run any time. Same as ./run.sh up
+#                        image or changed settings), and the phone seat. Safe to run any time. Same as ./run.sh up
 #   ./run.sh restart     stop and start both containers (picks up run.sh and image changes)
 #   ./run.sh shell       a shell in the kit container
 #   ./run.sh seat        open the phone seat (the Claude session your phone reaches)
@@ -23,7 +23,7 @@ KIT=sessionkit
 SPEECH=sessionkit-speech
 NET=sessionkit
 SPEECH_IMAGE=ghcr.io/speaches-ai/speaches:latest-cpu
-STT_MODEL=Systran/faster-whisper-small.en
+STT_MODEL=Systran/faster-whisper-base.en   # small.en hears better, about twice as slow on a CPU
 TTS_MODEL=speaches-ai/Kokoro-82M-v1.0-ONNX
 VOICE=af_heart   # a Kokoro voice id: `mouth voices` in the container lists them
 SSH_PORT=2222
@@ -89,10 +89,17 @@ ensure_audio() {
 src_hash() { cat Dockerfile docker/* | shasum | cut -c1-16; }
 image_hash() { docker image inspect -f '{{index .Config.Labels "sessionkit.src"}}' "$IMAGE" 2>/dev/null || true; }
 
-# The kit container needs recreating when it runs an older image, or when the
-# PulseAudio cookie exists but the container was started without it.
+# The kit container needs recreating when it runs an older image, when its
+# speech settings differ from the ones above, or when the PulseAudio cookie
+# exists but the container was started without it.
 kit_stale() {
     [ "$(docker inspect -f '{{.Image}}' "$KIT" 2>/dev/null)" != "$(docker image inspect -f '{{.Id}}' "$IMAGE" 2>/dev/null)" ] && return 0
+    local env
+    env=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$KIT" 2>/dev/null)
+    local want
+    for want in "STT_MODEL=$STT_MODEL" "TTS_MODEL=$TTS_MODEL" "VOICE=$VOICE"; do
+        grep -qxF "$want" <<<"$env" || return 0
+    done
     [ -f "$PULSE_COOKIE" ] && ! docker exec "$KIT" test -f /run/pulse-cookie && return 0
     return 1
 }
@@ -104,7 +111,7 @@ up() {
         build
     fi
     if running "$KIT" && kit_stale; then
-        say "Restarting the kit container on the current image and sound settings."
+        say "Restarting the kit container on the current image and settings."
         docker rm -f "$KIT" >/dev/null
     fi
     start_speech
